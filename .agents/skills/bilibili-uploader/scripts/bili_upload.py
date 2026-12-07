@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import hashlib
 import json
 import os
@@ -33,9 +34,13 @@ video_uploader._probe = _safe_probe
 # Route GLM models through Bailian (Dashscope) instead of Zhipu
 os.environ.setdefault("ACTIVE_LLM_VENDOR", "Alibaba (Bailian)")
 
-_COMMON_DIR = "/Users/shanfu/cc/Library/Tools/common"
-if os.path.isdir(_COMMON_DIR) and _COMMON_DIR not in sys.path:
-    sys.path.insert(0, _COMMON_DIR)
+_COMMON_DIRS = (
+    "/Users/shanfu/cc/Library/Tools/common",
+    "/Users/shanfu/cc/Library/Tools/autosub/Library/Tools/common",
+)
+for _common_dir in _COMMON_DIRS:
+    if os.path.isdir(_common_dir) and _common_dir not in sys.path:
+        sys.path.insert(0, _common_dir)
 try:
     from llm_utils import get_client as _get_llm_client, LLMProvider as _LLMProvider
     _LLM_AVAILABLE = True
@@ -90,7 +95,7 @@ def _load_cached_pre_info(cookies, now=None):
 
 
 def _save_cached_pre_info(cookies, pre_info):
-    if not isinstance(pre_info, dict):
+    if not isinstance(pre_info, dict) or not pre_info:
         return
     payload = {
         "credential_fingerprint": _credential_fingerprint(cookies),
@@ -394,27 +399,157 @@ def extract_best_cover(ffmpeg_exe, video_path, cover_path):
         subprocess.run(f'{ffmpeg_exe} -ss 1 -i "{video_path}" -vframes 1 -q:v 2 "{cover_path}" -y',
                       shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-TID_COMPUTER = 231
-TID_FINANCE = 207
-TID_SCIENCE = 122
-TID_CAREER = 21
+def _iter_bili_partitions(pre_info):
+    """Yield Bilibili's currently accepted second-level partitions."""
+    for top in pre_info.get("typelist", []) or []:
+        if not top.get("show", True):
+            continue
+        for child in top.get("children", []) or []:
+            if child.get("show", True) and child.get("id") is not None:
+                yield top, child
+
+
+def _partition_label(top, child):
+    return f"{top.get('name', '')}-{child.get('name', '')}"
+
+
+def _normalize_partition_name(value):
+    value = re.sub(r"\s*\(\d+\)\s*$", "", str(value or ""))
+    return value.strip().casefold()
+
+
+def _resolve_partition_by_name(pre_info, wanted_name):
+    """Resolve a GUI label, full path, or child name against official data."""
+    raw_name = str(wanted_name or "")
+    id_match = re.search(r"\((\d+)\)\s*$", raw_name)
+    wanted = _normalize_partition_name(raw_name)
+    if not wanted:
+        return None
+    exact = []
+    fuzzy = []
+    for top, child in _iter_bili_partitions(pre_info):
+        label = _partition_label(top, child)
+        candidates = (_normalize_partition_name(label),
+                      _normalize_partition_name(child.get("name")))
+        if wanted in candidates:
+            exact.append((child["id"], label))
+            continue
+        if id_match and child["id"] == int(id_match.group(1)):
+            continue
+        score = max(difflib.SequenceMatcher(None, wanted, item).ratio()
+                    for item in candidates)
+        if score >= 0.82:
+            fuzzy.append((score, child["id"], label))
+    if exact:
+        return exact[0]
+    if fuzzy:
+        fuzzy.sort(reverse=True)
+        return fuzzy[0][1:]
+    return None
+
+
+def _partition_exists(pre_info, tid):
+    try:
+        wanted = int(tid)
+    except (TypeError, ValueError):
+        return False
+    return any(child["id"] == wanted
+               for _top, child in _iter_bili_partitions(pre_info))
+
+
+def _validate_explicit_partition(pre_info, tid, category_name=None):
+    """Drop a stale tid, especially when B站 reuses ids across partitions."""
+    if tid is None:
+        return None
+    try:
+        wanted = int(tid)
+    except (TypeError, ValueError):
+        return None
+    if not _partition_exists(pre_info, wanted):
+        return None
+    if category_name:
+        resolved = _resolve_partition_by_name(pre_info, category_name)
+        if not resolved or resolved[0] != wanted:
+            return None
+    return wanted
+
+
+def _keyword_in_text(text, keyword):
+    if keyword.isascii():
+        return bool(re.search(
+            rf"(?<![A-Z0-9]){re.escape(keyword)}(?![A-Z0-9])",
+            text,
+        ))
+    return keyword in text
+
+
+def _resolve_preferred_partition(pre_info, aliases, description_keywords):
+    resolved = _resolve_partition_by_name(pre_info, aliases[0])
+    if resolved:
+        return resolved
+    for alias in aliases[1:]:
+        resolved = _resolve_partition_by_name(pre_info, alias)
+        if resolved:
+            return resolved
+    # If B站 renames a partition, its official description is the next best
+    # signal and avoids submitting a stale tid.
+    for _top, child in _iter_bili_partitions(pre_info):
+        haystack = (
+            str(child.get("name", "")) + str(child.get("description", ""))
+        )
+        if any(keyword in haystack for keyword in description_keywords):
+            return child["id"], _partition_label(_top, child)
+    return None
+
 
 def get_smart_partition(pre_info, match_context, full_text, category_name=None):
     if category_name:
-        typelist = pre_info.get("typelist", [])
-        for cat in typelist:
-            for child in cat.get("children", []):
-                if category_name in child.get("name", ""):
-                    return child["id"], f"{cat.get('name','')}-{child.get('name','')}"
-        print(f">>> ⚠️ 无法在官方最新一级分区中找到 '{category_name}'，将根据您的输入由 AI 算法为您智能定位最接近的板块...")
-    text = full_text.upper()
-    if any(kw in text for kw in ["编程", "代码", "CODE", "PYTHON", "SOFTWARE", "工程", "AI", "LLM", "GPT", "STARTUP", "ELON", "MUSK", "PALANTIR", "AGENT"]):
-        return TID_COMPUTER, "科技-计算机技术"
-    if any(kw in text for kw in ["投资", "股票", "基金", "FINANCE", "金融"]):
-        return TID_FINANCE, "知识-财经商业"
-    if any(kw in text for kw in ["职业", "求职", "面试"]):
-        return TID_CAREER, "知识-职业职场"
-    return TID_COMPUTER, "科技-计算机技术"
+        resolved = _resolve_partition_by_name(pre_info, category_name)
+        if resolved:
+            return resolved
+        print(
+            f">>> ⚠️ 无法在官方最新分区中找到 '{category_name}'，"
+            "将按视频内容重新选择。"
+        )
+
+    text = f"{match_context} {full_text}".upper()
+    rules = (
+        (
+            ("科技-计算机技术", "计算机技术", "软件应用"),
+            ("人工智能", "大数据", "软件开发", "软硬件开发"),
+            ("编程", "代码", "软件", "算法", "大数据", "深度学习",
+             "人工智能", "AI", "LLM", "GPT", "CODE", "PYTHON", "SOFTWARE",
+             "ENGINEER", "STARTUP", "PALANTIR", "AGENT"),
+        ),
+        (
+            ("知识-财经商业", "财经商业"),
+            ("财经", "商业", "经济金融"),
+            ("投资", "股票", "基金", "金融", "财经", "商业", "经济",
+             "FINANCE", "MARKET"),
+        ),
+        (
+            ("知识-职业职场", "职业职场"),
+            ("职场", "职业", "求职"),
+            ("职业", "求职", "面试", "职场", "简历", "CAREER", "JOB",
+             "INTERVIEW"),
+        ),
+    )
+    for aliases, description_keywords, keywords in rules:
+        if any(_keyword_in_text(text, keyword) for keyword in keywords):
+            resolved = _resolve_preferred_partition(
+                pre_info, aliases, description_keywords
+            )
+            if resolved:
+                return resolved
+
+    resolved = _resolve_preferred_partition(
+        pre_info,
+        ("科技-计算机技术", "计算机技术", "软件应用"),
+        ("人工智能", "大数据", "软件开发", "软硬件开发"),
+    )
+    if resolved:
+        return resolved
+    raise ValueError("B站预上传信息中没有可用投稿分区")
 
 async def get_target_season(pre_info, title, full_text, target_season_name=None, credential=None):
     """Find the best matching season (合集) for the video being uploaded.
@@ -668,6 +803,14 @@ async def upload_video(video_path, title, tid=None, season_id=None, tags=None,
             print(">>> 已停止上传。封面标题不能来自表单标题或文件名。")
             return False
     match_context = title
+    validated_tid = _validate_explicit_partition(pre_info, tid, category_name)
+    if tid != validated_tid:
+        print(
+            f">>> ⚠️ 指定分区 TID {tid} 已失效或与分区名不匹配，"
+            "将改为自动选择有效分区。",
+            flush=True,
+        )
+        tid = validated_tid
     if category_name and not tid:
         tid, pname = get_smart_partition(pre_info, match_context, f"{video_path} {description or ''}", category_name)
     elif not tid:
